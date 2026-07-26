@@ -332,6 +332,15 @@ static inline bool raid1_should_handle_error(struct bio *bio)
 static inline void raid1_write_error(struct mddev *mddev, struct md_rdev *rdev,
 				     struct bio *bio, bool allow_failfast)
 {
+	/*
+	 * The peer/member pairing failed, not the member: keep the range
+	 * fenced, but neither replace nor fail the member.
+	 */
+	if (bio->bi_status == BLK_STS_P2PDMA) {
+		set_bit(WriteErrorSeen, &rdev->flags);
+		return;
+	}
+
 	rdev_record_write_error(rdev);
 
 	if (allow_failfast && test_bit(FailFast, &rdev->flags) &&
