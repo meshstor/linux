@@ -27,7 +27,8 @@ TEST_PROGS := \
 	test_errno_never_zero_on_total_failure.sh \
 	test_knob_advertise_hotadd.sh \
 	test_diagnosability_p2pdma_status.sh \
-	test_rwf_nowait_no_silent_ack.sh
+	test_rwf_nowait_no_silent_ack.sh \
+	test_route_fence_el10.sh
 
 TEST_FILES := lib.sh run_vm.sh modules
 
