@@ -178,14 +178,28 @@ inject_off() {
 	done
 }
 
-"$MDADM" --create --run --force --assume-clean "$DEV" --level=10 \
-	--raid-devices=6 --layout=n3 --chunk="$CHUNK_KB" \
-	--data-offset=4M --bitmap=none \
+MDADM_CONF="$(mktemp "${IMG_DIR}/raid10-selftest.XXXXXX.conf")"
+echo "CREATE bbl=yes" > "$MDADM_CONF"
+"$MDADM" --create --run --force --assume-clean "$DEV" --config="$MDADM_CONF" \
+	--level=10 --raid-devices=6 --spare-devices=2 --layout=n3 \
+	--chunk="$CHUNK_KB" --data-offset=4M --bitmap=none \
 	"${LOOPS[0]}" "${LOOPS[1]}" "${LOOPS[2]}" "${LOOPS[3]}" \
 	"/dev/mapper/${DM_NAMES[0]}" "/dev/mapper/${DM_NAMES[1]}" \
-	>/dev/null 2>&1
+	"${SPARES[0]}" "${SPARES[1]}" \
+	>/dev/null 2>&1 || _rc=$?
+rm -f "$MDADM_CONF"
+[ "${_rc:-0}" -eq 0 ] || raid10_fail "mdadm --create $DEV failed"
 sleep 1
 raid10_wait_idle "$MD"
+
+for _d in "/dev/mapper/${DM_NAMES[0]}" "/dev/mapper/${DM_NAMES[1]}" \
+	  "${SPARES[0]}" "${SPARES[1]}"; do
+	_examine="$("$MDADM" -E "$_d" 2>/dev/null || true)"
+	case "$_examine" in
+	*"Bad Block Log"*) ;;
+	*) raid10_fail "$_d has no bad block log" ;;
+	esac
+done
 
 # The geometry math above assumes mdadm honoured --data-offset.
 DOFF=$("$MDADM" -E "${LOOPS[1]}" 2>/dev/null | awk '/Data Offset/ {print $4}')
@@ -198,13 +212,13 @@ fi
 echo 100000 > "$SYSFS/max_read_errors"
 raid10_set_sync_speed "$MD" "$SYNC_KBPS"
 
-# Fail members 0 and 3 (one per near-3 set) and re-add two spares with
-# recovery frozen, so a single recovery pass rebuilds both slots -- the
-# forced raise only exists when one window builds >= 2 r10bios.
+# Fail members 0 and 3 (one per near-3 set) with recovery frozen, so that
+# once it is let go a single recovery pass rebuilds both slots onto the two
+# hot spares -- the forced raise only exists when one window builds >= 2
+# r10bios.
 echo frozen > "$SYSFS/sync_action"
 "$MDADM" "$DEV" --fail "${LOOPS[0]}" --remove "${LOOPS[0]}" >/dev/null 2>&1
 "$MDADM" "$DEV" --fail "${LOOPS[3]}" --remove "${LOOPS[3]}" >/dev/null 2>&1
-"$MDADM" "$DEV" --add "${SPARES[0]}" --add "${SPARES[1]}" >/dev/null 2>&1
 echo idle > "$SYSFS/sync_action"
 
 for i in $(seq 1 20); do
@@ -228,13 +242,35 @@ inject_on
 # offset, table not resumed) would produce zero parking reads, the freeze side
 # would never be approached, and "survived the storm => PASS" would falsely
 # certify a run that exercised nothing.
+#
+# The reads are not done with dd: uutils dd, the default dd of Ubuntu 26.04,
+# fails every 512-byte O_DIRECT read with EINVAL, which made the first probe
+# fail on a healthy device and would make the second one pass on any device.
+# read_sector_direct <dev> <sector>: one 512-byte O_DIRECT read into an aligned
+# buffer; rc 0 on success, 5 on EIO, 1 on any other error (printed).
+read_sector_direct() {
+	python3 - "$1" "$2" <<'EOF'
+import errno, mmap, os, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECT)
+    os.preadv(fd, [mmap.mmap(-1, 512)], int(sys.argv[2]) * 512)
+except OSError as e:
+    if e.errno == errno.EIO:
+        sys.exit(5)
+    print(f"{sys.argv[1]}: {e.strerror}", file=sys.stderr)
+    sys.exit(1)
+EOF
+}
 _probe="/dev/mapper/${DM_NAMES[0]}"
-dd if="$_probe" of=/dev/null bs=512 count=1 iflag=direct status=none 2>/dev/null \
-	|| raid10_fail "injection control probe cannot read $_probe (open/EBUSY) -- harness broken, cannot confirm injection"
-if dd if="$_probe" of=/dev/null bs=512 skip="$BAD_DEV_START_SECT" count=1 \
-	iflag=direct status=none 2>/dev/null; then
-	raid10_fail "read-error injection did not engage (direct read of the bad segment on $_probe succeeded) -- force-raise vs freeze storm not exercised"
-fi
+read_sector_direct "$_probe" 0 \
+	|| raid10_fail "injection control probe cannot read sector 0 of $_probe -- harness broken, cannot confirm injection"
+_rc=0
+read_sector_direct "$_probe" "$BAD_DEV_START_SECT" || _rc=$?
+case "$_rc" in
+0)	raid10_fail "read-error injection did not engage (direct read of the bad segment on $_probe succeeded) -- force-raise vs freeze storm not exercised" ;;
+5)	;;
+*)	raid10_fail "direct read of the bad segment on $_probe failed with an error other than EIO -- cannot confirm injection" ;;
+esac
 
 # Hammer the bad megabyte with mixed direct I/O.  Each failing read
 # parks in the forced raise's bucket and feeds raid10d a freeze_array()
