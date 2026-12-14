@@ -181,6 +181,13 @@ set -f
 QOPTS="$(printf '%s ' $COMMON $NVME)"
 set +f
 INNER="$(printf '%q ' "$@")"
+# The guest runs the host's udev rules, mdadm's incremental assembly among
+# them. When a test stops its array and reloads a member's dm table, the
+# change event finds the superblock the array left on the member, the host's
+# mdadm assembles it as a native md array, and the test's next --create finds
+# the members busy. Mask the rule for the life of this throwaway guest: a file
+# in /run/udev/rules.d replaces the rule file of the same name.
+INNER="mkdir -p /run/udev/rules.d && : >/run/udev/rules.d/64-md-raid-assembly.rules && udevadm control --reload; $INNER"
 # Route the command's output and exit status through the vout serial
 # (see the chardev note above): everything lands in $SCRATCH/vout.log
 # host-side, terminated by a P2PRC=<n> marker line. The trailing marker
