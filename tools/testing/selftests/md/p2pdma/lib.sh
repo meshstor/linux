@@ -106,12 +106,20 @@ p2p_bdf_by_serial() {
 
 P2P_ARRAY=""
 p2p_make_array() {   # p2p_make_array <level> <dev1> <dev2> [dev3 dev4 ...] -> echoes /dev/ms0
-	local level="$1" dev="/dev/${P2P_DEV_PREFIX}0"
+	local level="$1" dev="/dev/${P2P_DEV_PREFIX}0" conf rc m
 	shift
-	"$MDADM" --create "$dev" --run --force --level="$level" \
+	conf="$(mktemp)"
+	echo "CREATE bbl=yes" >"$conf"
+	rc=0
+	"$MDADM" --create "$dev" --config="$conf" --run --force --level="$level" \
 		--raid-devices=$# --assume-clean --bitmap=none \
-		--metadata=1.2 "$@" >/dev/null 2>&1 \
-		|| p2p_fail "mdadm --create $dev failed"
+		--metadata=1.2 "$@" >/dev/null 2>&1 || rc=$?
+	rm -f "$conf"
+	[ "$rc" -eq 0 ] || p2p_fail "mdadm --create $dev failed"
+	for m in "$@"; do
+		"$MDADM" --examine "$m" 2>/dev/null | grep -q 'Bad Block Log' \
+			|| p2p_fail "$m has no bad block log"
+	done
 	P2P_ARRAY="$dev"
 	echo "$dev"
 }
